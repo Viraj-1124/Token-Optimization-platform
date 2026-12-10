@@ -6,12 +6,14 @@ TASKS = {
     "summary": re.compile(r"\b(summar|summary|summarize|tl;dr|key points)\b", re.I),
     "structured": re.compile(r"\b(json|yaml|xml|schema|csv|structured|format)\b", re.I),
     "creative": re.compile(r"\b(story|poem|creative|fiction|dialogue|brainstorm)\b", re.I),
+    "question_answering": re.compile(r"\b(question|answer|explain|what|why|how|who|when|where)\b", re.I),
 }
 STRATEGIES = {
     "code": "Code task: conservative normalization; preserve specifications and examples",
     "summary": "Summary task: conservative normalization; preserve source scope and length constraints",
     "structured": "Structured-output task: preserve format and schema requirements",
     "creative": "Creative task: preserve style, tone, and content requirements",
+    "question_answering": "Question-answering task: retrieve only task-relevant context and preserve requested scope",
     "general": "General task: conservative normalization and exact-duplicate removal",
 }
 

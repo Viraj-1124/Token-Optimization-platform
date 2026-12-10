@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+frontend/dist/
+frontend/node_modules/
+backend/data/*.sqlite3
+backend/data/*.sqlite3-shm
+backend/data/*.sqlite3-wal
