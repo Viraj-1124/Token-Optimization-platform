@@ -12,6 +12,64 @@ const demoScenarios = {
   noop: { label:'Short task + expected no-op', task:'Answer a simple arithmetic question.', prompt:'What is 2 + 2? Reply with only the number.', context:'' },
 };
 
+function describeContextDiff(sourceItems, context) {
+  const reasons = context?.reasons || [];
+  const removed = new Set(context?.removed_indices || []);
+  const pruningDisabled = context?.strategy === 'disabled';
+  const kept = new Set(pruningDisabled
+    ? sourceItems.map((_, index) => index)
+    : reasons.map(reason => reason.index));
+
+  return sourceItems.map((item, index) => {
+    const reason = reasons.find(entry => entry.index === index);
+    const normalized = item.content.replace(/\s+/g, ' ').trim().toLowerCase();
+    const duplicateOf = sourceItems.findIndex((candidate, candidateIndex) =>
+      candidateIndex < index && candidate.content.replace(/\s+/g, ' ').trim().toLowerCase() === normalized);
+    const isKept = kept.has(index);
+    let explanation;
+    if (pruningDisabled) explanation = 'Pruning is disabled; original item retained.';
+    else if (isKept) explanation = `${reason?.reason || 'Selected'}${reason ? ` · rank score ${reason.score}` : ''}`;
+    else if (removed.has(index) && duplicateOf >= 0) explanation = `Duplicate of earlier item ${duplicateOf + 1}; duplicate content is collapsed.`;
+    else explanation = `Outside the selected ${context?.strategy || 'context'} ranking (16-item limit; critical items are retained).`;
+    return { ...item, index, isKept, explanation };
+  });
+}
+
+function ContextDiff({ sourceItems, context }) {
+  const rows = describeContextDiff(sourceItems, context);
+  const keptRows = rows.filter(row => row.isKept);
+  const prunedRows = rows.filter(row => !row.isKept);
+  return <section className="context-diff panel">
+    <div className="panel-head">
+      <div><span className="step">DIFF</span><b>Context pruning diff</b></div>
+      <span className="hint">{keptRows.length} kept · {prunedRows.length} pruned · {context.strategy}</span>
+    </div>
+    <div className="context-diff-grid">
+      <article className="context-diff-column">
+        <div className="context-diff-label">ORIGINAL CONTEXT · {rows.length} ITEMS</div>
+        <div className="context-diff-list">
+          {rows.length ? rows.map(row => <div className="context-diff-row" key={row.index}>
+            <div className="context-diff-meta"><span className={`context-diff-status ${row.isKept ? 'kept' : 'pruned'}`}>{row.isKept ? 'KEPT' : 'PRUNED'}</span><span className="context-diff-kind">{row.kind}</span></div>
+            <p>{row.content}</p>
+            <small>{row.explanation}</small>
+          </div>) : <div className="empty">No context items were supplied.</div>}
+        </div>
+      </article>
+      <article className="context-diff-column">
+        <div className="context-diff-label">OPTIMIZED CONTEXT · {keptRows.length} ITEMS</div>
+        <div className="context-diff-list">
+          {keptRows.length ? keptRows.map(row => <div className="context-diff-row optimized" key={row.index}>
+            <div className="context-diff-meta"><span className="context-diff-status kept">KEPT</span><span className="context-diff-kind">{row.kind}</span></div>
+            <p>{row.content}</p>
+            <small>{row.explanation}</small>
+          </div>) : <div className="empty">No context items remain.</div>}
+        </div>
+      </article>
+    </div>
+    <div className="card-note">Context tokens: {context.original_tokens} → {context.optimized_tokens} · saved {context.tokens_saved} ({context.savings_percent}%). Rank labels are lexical heuristics; review the retained context before use.</div>
+  </section>;
+}
+
 function App() {
   const [prompt, setPrompt] = useState(sample);
   const [result, setResult] = useState(null);
@@ -23,6 +81,7 @@ function App() {
   const [strategy, setStrategy] = useState('conservative');
   const [layer2Options, setLayer2Options] = useState({enable_pruning:true,enable_memory:true,enable_cache:true,enable_workflow:true,enable_routing:true});
   const [layer2, setLayer2] = useState(null);
+  const [layer2SourceItems, setLayer2SourceItems] = useState([]);
   const [layer2Busy, setLayer2Busy] = useState(false);
   const [layer2Error, setLayer2Error] = useState('');
   const [adaptiveTask, setAdaptiveTask] = useState('Summarize the launch decision and list the next actions.');
@@ -51,7 +110,7 @@ function App() {
   function loadDemoScenario(key) {
     const d=demoScenarios[key]; setDemoScenario(key); setTask(d.task); setAdaptiveTask(d.task);
     setPrompt(d.prompt); setAdaptivePrompt(d.prompt); setContextText(d.context);
-    setAdaptiveResult(null); setAdaptiveBenchmark(null); setAdaptiveFeedback(null); setBenchmarkFeedback({}); setAdaptiveError(''); setLayer2(null); setLayer2Error('');
+    setAdaptiveResult(null); setAdaptiveBenchmark(null); setAdaptiveFeedback(null); setBenchmarkFeedback({}); setAdaptiveError(''); setLayer2(null); setLayer2SourceItems([]); setLayer2Error('');
   }
   async function run() {
     setBusy(true); setError('');
@@ -64,11 +123,12 @@ function App() {
   }
   const copy = async () => { if (result) await navigator.clipboard.writeText(result.optimized); };
   async function runLayer2() {
-    setLayer2Busy(true); setLayer2Error('');
+    setLayer2Busy(true); setLayer2Error(''); setLayer2(null);
     const items = contextText.split('\n').map(line => line.trim()).filter(Boolean).map(line => {
       const match = line.match(/^(instruction|decision|retrieved|memory|assistant|user|system):\s*(.*)$/i);
       return match ? { role: ['instruction','decision','retrieved','memory'].includes(match[1].toLowerCase()) ? 'system' : match[1].toLowerCase(), kind: ['instruction','decision','retrieved','memory'].includes(match[1].toLowerCase()) ? match[1].toLowerCase() : 'conversation', content: match[2] } : { role: 'user', kind: 'conversation', content: line };
     });
+    setLayer2SourceItems(items);
     try {
       const res = await fetch('http://localhost:8000/api/layer2/optimize', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task, items, strategy, max_items: 16, ...layer2Options }) });
       if (!res.ok) throw new Error((await res.json()).detail || 'Context analysis failed');
@@ -123,7 +183,7 @@ function App() {
   }
   return <main className="shell">
     <header><div className="brand"><span className="mark">T</span><span>Token<span className="accent">Lab</span></span></div><span className="badge"><i/> DETERMINISTIC ENGINE</span></header>
-    <nav className="layer-tabs"><button className={layer==='prompt'?'active':''} onClick={()=>setLayer('prompt')}>LAYER 1 <span>Prompt Optimization</span></button><button className={layer==='context'?'active':''} onClick={()=>setLayer('context')}>LAYER 2 <span>Context & Workflow</span></button><button className={layer==='adaptive'?'active':''} onClick={()=>{setLayer('adaptive');loadAdaptiveDashboard();}}>LAYER 3 <span>Adaptive Intelligence</span></button></nav>
+    <nav className="layer-tabs"><button className={layer==='prompt'?'active':''} onClick={()=>setLayer('prompt')}><span>Prompt Optimization</span></button><button className={layer==='context'?'active':''} onClick={()=>setLayer('context')}><span>Context &amp; Workflow</span></button><button className={layer==='adaptive'?'active':''} onClick={()=>{setLayer('adaptive');loadAdaptiveDashboard();}}><span>Adaptive Intelligence</span></button></nav>
     {layer==='prompt' && <><section className="hero"><div className="eyebrow">RESEARCH WORKBENCH <span>·</span> v0.1</div><h1>Spend fewer tokens.<br/><em>Keep the intent.</em></h1><p>Measure conservative prompt optimizations before you put them to work. No LLM call required.</p></section>
     <section className="workspace"><div className="panel input-panel"><div className="panel-head"><div><span className="step">01</span><b>Original prompt</b></div><span className="hint">Paste a prompt to analyze</span></div><textarea value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="Describe the task and constraints…"/><div className="panel-foot"><span>{prompt.length} characters</span><button className="run" disabled={busy || !prompt.trim()} onClick={run}>{busy ? 'Analyzing…' : 'Analyze prompt'} <span>→</span></button></div></div>
       <div className="panel output-panel"><div className="panel-head"><div><span className="step">02</span><b>Optimized prompt</b></div>{result && <button className="copy" onClick={copy}>Copy ↗</button>}</div>{result ? <><div className="result-text">{result.optimized}</div><div className="strategy"><span>ADAPTIVE STRATEGY</span><p>{result.strategy}</p>{result.changes.map(x => <small key={x}>✓ {x}</small>)}</div></> : <div className="empty"><div className="empty-icon">↘</div><b>Results will appear here</b><span>Run an analysis to see the proposed prompt.</span></div>}</div></section>
@@ -134,6 +194,7 @@ function App() {
       <section className="panel context-panel"><div className="panel-head"><div><span className="step">01</span><b>Current task</b></div><span className="hint">What should the model do now?</span></div><input className="task-input" value={task} onChange={e=>setTask(e.target.value)} placeholder="Describe the current task"/><div className="panel-head context-head"><div><span className="step">02</span><b>Conversation & retrieved context</b></div><span className="hint">One message per line · prefix instruction:, decision:, retrieved:</span></div><textarea className="context-input" value={contextText} onChange={e=>setContextText(e.target.value)} placeholder="user: ..."/><div className="controls-row"><label>Pruning strategy <select value={strategy} onChange={e=>setStrategy(e.target.value)}><option value="conservative">Conservative</option><option value="relevance">Relevance</option><option value="recent">Recent</option></select></label>{Object.entries({enable_pruning:'Prune context',enable_memory:'Compact memory',enable_cache:'Local cache',enable_workflow:'Workflow advice',enable_routing:'Model routing'}).map(([key,label])=><label className="check-control" key={key}><input type="checkbox" checked={layer2Options[key]} onChange={e=>setLayer2Options({...layer2Options,[key]:e.target.checked})}/>{label}</label>)}</div><div className="panel-foot"><span>Exact cache · critical context retained</span><button className="run" disabled={layer2Busy||!task.trim()} onClick={runLayer2}>{layer2Busy?'Analyzing…':'Optimize context'} <span>→</span></button></div></section>
       {layer2Error&&<div className="error">{layer2Error}</div>}
       {layer2&&<><section className="metrics"><article><span>CONTEXT TOKENS · {layer2.context.tokenizer}</span><div><strong>{layer2.context.original_tokens}</strong><i>→</i><strong className="green">{layer2.context.optimized_tokens}</strong></div><small>Original <b>·</b> Optimized</small></article><article><span>PRUNED TOKENS</span><div><strong className="green">{layer2.context.tokens_saved}</strong></div><small>{layer2.context.savings_percent}% input reduction</small></article><article><span>LOCAL CACHE</span><div><strong className={layer2.cache.hit?'green':''}>{layer2.cache.hit?'HIT':'MISS'}</strong></div><small>{layer2.latency_ms} ms · response cache hit rate {layer2.cache_stats.response_hit_rate_percent}% since clear</small></article><article><span>WORKFLOW CALLS · ESTIMATE</span><div><strong>{layer2.workflow.calls_before_estimate??'—'}</strong><i>→</i><strong className="green">{layer2.workflow.calls_after_estimate??'—'}</strong></div><small>Heuristic · no LLM calls executed</small></article></section>
+      <ContextDiff sourceItems={layer2SourceItems} context={layer2.context}/>
       <section className="layer2-grid"><article className="panel layer-card"><div className="panel-head"><b>Selected context</b><span className="hint">{layer2.context.strategy} pruning</span></div><div className="context-list">{layer2.context.items.map((item,i)=><div className="context-row" key={i}><span>{item.kind}</span><p>{item.content}</p></div>)}</div><div className="card-note">{layer2.context.note}</div></article><article className="panel layer-card"><div className="panel-head"><b>Compact memory</b><span className="hint">{layer2.memory.method}</span></div><pre className="memory-output">{layer2.memory.memory||'No memory created.'}</pre><div className="card-note">Tokens: {layer2.memory.original_tokens??0} → {layer2.memory.memory_tokens??0} · saved {layer2.memory.tokens_saved??0} ({layer2.memory.savings_percent??0}%). {layer2.memory.note||'Memory generation disabled.'}</div></article></section>
       <section className="layer2-grid"><article className="panel layer-card"><div className="panel-head"><b>Workflow & model recommendation</b></div><div className="recommendation"><span>WORKFLOW</span><p>{layer2.workflow.workflow}</p><span>COMPLEXITY · {layer2.workflow.complexity}</span><span>MODEL TIER · {layer2.model_routing.recommended_tier}</span><p>{layer2.model_routing.reason}</p><small>{layer2.model_routing.note}</small></div></article><article className="panel layer-card"><div className="panel-head"><b>Cache & savings accounting</b></div><div className="recommendation"><p>{layer2.cache.note}</p><p>{layer2.workflow.note}</p><span>API COST SAVINGS · NOT ESTIMATED</span><small>Token pruning is input reduction. Cache hits here reuse local analysis only; no avoided LLM call or provider cost is counted.</small>{layer2.semantic_candidates.length>0&&<><span>SIMILAR QUERY CANDIDATES · MANUAL REVIEW</span>{layer2.semantic_candidates.map((c,i)=><small key={i}>{Math.round(c.similarity*100)}% match · not reused</small>)}</>}</div></article></section></>}
     </>}
